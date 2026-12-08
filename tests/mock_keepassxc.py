@@ -145,8 +145,10 @@ class MockKeePassXC:
         if action == "get-database-entries":
             if not self.allow_list_entries:
                 return None, "19"
-            return {"entries": [{"title": e["name"], "uuid": e["uuid"], "url": e.get("url", "")}
-                                for e in self._all()]}, None
+            items = [{"title": e["name"], "uuid": e["uuid"], "url": e.get("url", "")} for e in self._all()]
+            if not items:
+                return None, "16"
+            return {"entries": items}, None
         if action == "get-totp":
             return {"totp": self.totp.get(req["uuid"], "")}, None
         return None, "12"

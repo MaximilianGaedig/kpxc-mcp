@@ -102,6 +102,7 @@ def hs(tmp_path, monkeypatch):
 @pytest.fixture
 def no_desktop(monkeypatch):
     monkeypatch.setattr(approve.Desktop, "available", staticmethod(lambda: False))
+    monkeypatch.setattr(approve.MacOSDesktop, "available", staticmethod(lambda: False))
 
 
 def test_allow_from_phone_ignores_bot_and_strangers(hs, no_desktop):
@@ -161,6 +162,7 @@ def desktop(monkeypatch):
 
     def install(fake):
         holder["d"] = fake
+        monkeypatch.setattr(approve.MacOSDesktop, "available", staticmethod(lambda: False))
         monkeypatch.setattr(approve.Desktop, "available", staticmethod(lambda: True))
         monkeypatch.setattr(approve, "Desktop", type("D", (), {"available": staticmethod(lambda: True),
                                                                "__new__": lambda cls: fake}))
@@ -300,3 +302,100 @@ def test_desktop_once_always_deny_buttons(tmp_path, monkeypatch, code, out, expe
     assert "--question" in args and "--ok-label=Allow once" in args and "--extra-button=Allow always: gh" in args
     assert "--title=kpxc-mcp: some-project" in args
     assert any(a.startswith("--text=Agent working in /work/some-project") for a in args)
+
+
+def test_applescript_quote_escapes_special_chars():
+    raw = 'line1 "q" \\ slash\r\nline2\t\x00←—'
+    quoted = approve._applescript_quote(raw)
+    assert quoted == '"line1 \\"q\\" \\\\ slash\\nline2\\t←—"'
+
+
+def _install_fake_osascript(tmp_path, monkeypatch, body):
+    log = tmp_path / "osa_args"
+    fake = tmp_path / "osascript"
+    fake.write_text(f"#!/bin/sh\nprintf '%s\\n' \"$@\" > {log}\n{body}\n")
+    fake.chmod(0o755)
+    monkeypatch.setattr(approve, "OSASCRIPT", str(fake))
+    monkeypatch.setattr(approve.sys, "platform", "darwin")
+    return log
+
+
+@pytest.mark.parametrize("out,expected", [("BTN:Allow once", "once"), ("BTN:Allow always", "always"), ("DENY", None)])
+def test_macos_desktop_once_always_deny(tmp_path, monkeypatch, out, expected):
+    from kpxc_mcp import context
+    log = _install_fake_osascript(tmp_path, monkeypatch, f"printf '%s\\n' '{out}'")
+    assert approve.MacOSDesktop.available() is True
+    context.set_caller("/work/some-project")
+    try:
+        got = approve.MacOSDesktop().ask("run gh", [("once", "Allow once"), ("always", "Allow always: gh")])
+    finally:
+        context.set_caller(None)
+    args = log.read_text().splitlines()
+    assert got == expected
+    assert args[0] == "-e"
+    script = "\n".join(args[1:])
+    assert 'with title "kpxc-mcp: some-project"' in script
+    assert "Agent working in /work/some-project" in script
+    assert "Allow always: gh" in script
+    assert 'buttons {"Deny", "Allow always", "Allow once"}' in script
+
+
+def test_macos_desktop_confirm_and_errors(tmp_path, monkeypatch):
+    _install_fake_osascript(tmp_path, monkeypatch, "printf 'BTN:Allow\\n'")
+    assert approve.MacOSDesktop().ask("fill login", [("allow", "")]) == "allow"
+
+    _install_fake_osascript(tmp_path, monkeypatch, "printf 'DENY\\n'")
+    assert approve.MacOSDesktop().ask("fill login", [("allow", "")]) is None
+
+    _install_fake_osascript(tmp_path, monkeypatch, "printf 'TIMEOUT\\n'")
+    with pytest.raises(approve.NoAnswer, match="timed out"):
+        approve.MacOSDesktop().ask("fill login", [("allow", "")])
+
+    _install_fake_osascript(tmp_path, monkeypatch, "exit 1")
+    with pytest.raises(approve.NoAnswer, match="exited with 1"):
+        approve.MacOSDesktop().ask("fill login", [("allow", "")])
+
+
+def test_macos_desktop_choose_multiple_entries(tmp_path, monkeypatch):
+    options = [("u1", "Work — me@work"), ("u2", "Work — me@work")]
+    log = _install_fake_osascript(tmp_path, monkeypatch, "printf 'ITEM:2. Work — me@work\\n'")
+    assert approve.MacOSDesktop().ask("pick entry", options) == "u2"
+    script = log.read_text()
+    assert "choose from list" in script
+    assert '"1. Work — me@work", "2. Work — me@work"' in script
+
+    _install_fake_osascript(tmp_path, monkeypatch, "printf 'DENY\\n'")
+    assert approve.MacOSDesktop().ask("pick entry", options) is None
+
+
+def test_macos_desktop_withdraw_terminates_process(tmp_path, monkeypatch):
+    _install_fake_osascript(tmp_path, monkeypatch, "sleep 30")
+    desk = approve.MacOSDesktop()
+    err = []
+
+    def run():
+        try:
+            desk.ask("fill login", [("allow", "")])
+        except Exception as exc:
+            err.append(exc)
+
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+    for _ in range(50):
+        if desk.proc is not None:
+            break
+        time.sleep(0.02)
+    assert desk.proc is not None
+    t0 = time.monotonic()
+    desk.withdraw()
+    t.join(timeout=2)
+    assert not t.is_alive()
+    assert time.monotonic() - t0 < 2
+    assert len(err) == 1 and isinstance(err[0], approve.NoAnswer)
+
+
+def test_race_uses_macos_desktop_on_darwin(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    monkeypatch.setattr(approve.Desktop, "available", staticmethod(lambda: False))
+    _install_fake_osascript(tmp_path, monkeypatch, "printf 'BTN:Allow\\n'")
+    assert approve.confirm("run curl") is True

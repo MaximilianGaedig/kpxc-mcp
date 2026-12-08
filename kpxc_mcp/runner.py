@@ -16,13 +16,35 @@ import base64
 import os
 import re
 import shutil
+import stat
 import subprocess
+import sys
 from urllib.parse import quote, urlsplit
 
 from . import approve, remember
 from .keepassxc import connect_associated, string_fields
 
-SYSTEM_PATH = f"/run/current-system/sw/bin:/etc/profiles/per-user/{os.environ.get('USER', '')}/bin"
+NIX_SYSTEM_PATH = f"/run/current-system/sw/bin:/etc/profiles/per-user/{os.environ.get('USER', '')}/bin"
+MACOS_SYSTEM_PATH = "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin"
+POSIX_SYSTEM_PATH = "/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin"
+
+MACOS_TRUSTED_ROOTS = ("/usr/bin", "/bin", "/usr/sbin", "/sbin", "/opt/homebrew", "/usr/local", "/nix/store")
+POSIX_TRUSTED_ROOTS = ("/usr/bin", "/bin", "/usr/sbin", "/sbin", "/usr/local", "/nix/store")
+
+
+def _is_nixos():
+    return sys.platform.startswith("linux") and os.path.isdir("/run/current-system/sw/bin")
+
+
+def _default_system_path():
+    if _is_nixos():
+        return NIX_SYSTEM_PATH
+    if sys.platform == "darwin":
+        return MACOS_SYSTEM_PATH
+    return POSIX_SYSTEM_PATH
+
+
+SYSTEM_PATH = _default_system_path()
 OUTPUT_LIMIT = 256 * 1024
 
 # Commands that can run arbitrary code or forward their environment anywhere; allowing one defeats the policy.
@@ -44,13 +66,70 @@ class PolicyError(Exception):
     pass
 
 
+def _extra_trusted_dirs():
+    raw = os.environ.get("KPXC_MCP_TRUSTED_PATHS", "")
+    dirs = []
+    for entry in raw.split(os.pathsep):
+        if not entry or not os.path.isabs(entry):
+            continue
+        real = os.path.realpath(entry)
+        if real == os.sep:
+            continue
+        try:
+            st = os.stat(real)
+        except OSError:
+            continue
+        if not stat.S_ISDIR(st.st_mode) or (st.st_mode & stat.S_IWOTH):
+            continue
+        dirs.append(real)
+    return dirs
+
+
+def _trusted_roots():
+    if _is_nixos():
+        return ("/nix/store",)
+    base = MACOS_TRUSTED_ROOTS if sys.platform == "darwin" else POSIX_TRUSTED_ROOTS
+    roots = [os.path.realpath(r) for r in base]
+    roots.extend(_extra_trusted_dirs())
+    return tuple(dict.fromkeys(r for r in roots if r and r != os.sep))
+
+
+def _in_trusted_root(real, roots):
+    for root in roots:
+        prefix = root if root.endswith(os.sep) else root + os.sep
+        if real.startswith(prefix):
+            return True
+    return False
+
+
 def resolve_command(name):
-    path = name if name.startswith("/nix/store/") else shutil.which(name, path=SYSTEM_PATH)
+    if not name:
+        raise PolicyError("empty command")
+    roots = _trusted_roots()
+    if os.path.isabs(name):
+        path = name if os.path.isfile(name) and os.access(name, os.X_OK) else None
+    elif os.sep in name or (os.altsep and os.altsep in name):
+        raise PolicyError(f"{name!r} must be a command name or an absolute path")
+    else:
+        search_path = SYSTEM_PATH
+        if not _is_nixos():
+            extra = _extra_trusted_dirs()
+            if extra:
+                search_path = os.pathsep.join([search_path, *extra])
+        path = shutil.which(name, path=search_path)
     if not path:
         raise PolicyError(f"{name!r} is not on the system PATH")
     real = os.path.realpath(path)
-    if not real.startswith("/nix/store/"):
-        raise PolicyError(f"{name!r} does not resolve into /nix/store")
+    if not _in_trusted_root(real, roots):
+        if roots == ("/nix/store",):
+            raise PolicyError(f"{name!r} does not resolve into /nix/store")
+        raise PolicyError(f"{name!r} does not resolve into a trusted system directory")
+    try:
+        parent_mode = os.stat(os.path.dirname(real)).st_mode
+    except OSError:
+        parent_mode = 0
+    if parent_mode & stat.S_IWOTH:
+        raise PolicyError(f"{name!r} resides in a world-writable directory")
     return real
 
 

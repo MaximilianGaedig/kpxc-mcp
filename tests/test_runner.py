@@ -1,6 +1,8 @@
 import base64
 import json
 import http.server
+import os
+import stat
 import threading
 from urllib.parse import quote
 
@@ -56,7 +58,11 @@ def test_command_must_be_listed_and_resolve_into_store():
     policy = entry_policy(entry(**{"agent-commands": "curl"}), "https://api.example.com")
     with pytest.raises(PolicyError, match="not in the entry"):
         check_argv(["wget", "https://api.example.com/"], policy)
-    assert check_argv(["curl"], policy).startswith("/nix/store/")
+    exe = check_argv(["curl"], policy)
+    if runner._is_nixos():
+        assert exe.startswith("/nix/store/")
+    else:
+        assert runner._in_trusted_root(exe, runner._trusted_roots())
     policy = entry_policy(entry(**{"agent-commands": "definitely-not-a-command"}), "https://api.example.com")
     with pytest.raises(PolicyError, match="system PATH"):
         check_argv(["definitely-not-a-command"], policy)
@@ -66,10 +72,86 @@ def test_command_outside_store_refused(tmp_path, monkeypatch):
     shim = tmp_path / "curl"
     shim.write_text("#!/bin/sh\nprintenv\n")
     shim.chmod(0o755)
+    monkeypatch.setattr(runner, "_is_nixos", lambda: True)
     monkeypatch.setattr(runner, "SYSTEM_PATH", str(tmp_path))
     policy = entry_policy(entry(**{"agent-commands": "curl"}), "https://api.example.com")
     with pytest.raises(PolicyError, match="does not resolve into /nix/store"):
         check_argv(["curl"], policy)
+
+
+def test_macos_trusted_resolution_and_untrusted_rejection(tmp_path, monkeypatch):
+    monkeypatch.setattr(runner.sys, "platform", "darwin")
+    monkeypatch.setattr(runner, "_is_nixos", lambda: False)
+    monkeypatch.delenv("KPXC_MCP_TRUSTED_PATHS", raising=False)
+
+    untrusted_dir = tmp_path / "untrusted"
+    untrusted_dir.mkdir(mode=0o755)
+    shim = untrusted_dir / "curl"
+    shim.write_text("#!/bin/sh\nprintenv\n")
+    shim.chmod(0o755)
+
+    monkeypatch.setattr(runner, "SYSTEM_PATH", str(untrusted_dir))
+    with pytest.raises(PolicyError, match="trusted system directory"):
+        check_argv(["curl"], entry_policy(entry(**{"agent-commands": "curl"}), "https://api.example.com"))
+
+    # Absolute path in /tmp or $HOME is also refused
+    with pytest.raises(PolicyError, match="trusted system directory"):
+        check_argv([str(shim)], entry_policy(entry(**{"agent-commands": str(shim)}), "https://api.example.com"))
+
+    fake_home = tmp_path / "home" / "bin"
+    fake_home.mkdir(parents=True)
+    home_shim = fake_home / "mytool"
+    home_shim.write_text("#!/bin/sh\necho ok\n")
+    home_shim.chmod(0o755)
+    with pytest.raises(PolicyError, match="trusted system directory"):
+        runner.resolve_command(str(home_shim))
+
+    # Relative path is refused
+    with pytest.raises(PolicyError, match="command name or an absolute path"):
+        runner.resolve_command("./curl")
+
+    # Custom trusted dir works when safe (0o755), but symlinks escaping to untrusted dirs are refused
+    trusted_dir = tmp_path / "trusted"
+    trusted_dir.mkdir(mode=0o755)
+    trusted_bin = trusted_dir / "safe-tool"
+    trusted_bin.write_text("#!/bin/sh\necho ok\n")
+    trusted_bin.chmod(0o755)
+    escaping_link = trusted_dir / "escape-tool"
+    escaping_link.symlink_to(shim)
+
+    world_writable = tmp_path / "world-writable"
+    world_writable.mkdir()
+    os.chmod(world_writable, 0o777)
+    ww_bin = world_writable / "ww-tool"
+    ww_bin.write_text("#!/bin/sh\necho ok\n")
+    ww_bin.chmod(0o755)
+
+    monkeypatch.setenv("KPXC_MCP_TRUSTED_PATHS", os.pathsep.join([str(trusted_dir), str(world_writable), "rel/dir"]))
+    assert runner.resolve_command("safe-tool") == os.path.realpath(trusted_bin)
+    with pytest.raises(PolicyError, match="trusted system directory"):
+        runner.resolve_command("escape-tool")
+    with pytest.raises(PolicyError, match="system PATH"):
+        runner.resolve_command("ww-tool")
+    with pytest.raises(PolicyError, match="trusted system directory"):
+        runner.resolve_command(str(ww_bin))
+
+
+def test_nixos_accepts_store_path_and_refuses_non_store(tmp_path, monkeypatch):
+    monkeypatch.setattr(runner, "_is_nixos", lambda: True)
+    store_exe = "/nix/store/abc123-curl/bin/curl"
+    monkeypatch.setattr(runner.os.path, "isfile", lambda p: p == store_exe)
+    monkeypatch.setattr(runner.os, "access", lambda p, m: p == store_exe)
+    monkeypatch.setattr(runner.os.path, "realpath", lambda p: store_exe if p == store_exe else str(tmp_path / "other"))
+    monkeypatch.setattr(runner.os, "stat", lambda p: type("S", (), {"st_mode": stat.S_IFDIR | 0o555})())
+    assert runner.resolve_command(store_exe) == store_exe
+
+    shim = tmp_path / "curl"
+    shim.write_text("#!/bin/sh\n")
+    shim.chmod(0o755)
+    monkeypatch.undo()
+    monkeypatch.setattr(runner, "_is_nixos", lambda: True)
+    with pytest.raises(PolicyError, match="does not resolve into /nix/store"):
+        runner.resolve_command(str(shim))
 
 
 def test_redact_covers_common_encodings():

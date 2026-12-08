@@ -14,6 +14,7 @@ import json
 import os
 import secrets
 import socket
+import subprocess
 import sys
 import threading
 import time
@@ -25,6 +26,7 @@ from .server import reply
 
 DEFAULT_PORT = 47321
 MAX_BODY = 1 << 20
+LSOF = "/usr/sbin/lsof"
 
 
 def token_path():
@@ -52,8 +54,53 @@ def _hex_port(addr):
     return int(addr.rsplit(":", 1)[1], 16)
 
 
+def _darwin_peer_pid(client_port, server_port):
+    try:
+        proc = subprocess.run(
+            [LSOF, "-a", "-n", "-P", "-u", str(os.getuid()), "-i", f"TCP:{client_port}", "-F", "pn"],
+            capture_output=True, text=True, timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    wanted = {
+        f"127.0.0.1:{client_port}->127.0.0.1:{server_port}",
+        f"[::1]:{client_port}->[::1]:{server_port}",
+    }
+    pid = None
+    for line in proc.stdout.splitlines():
+        if line.startswith("p") and line[1:].isdigit():
+            pid = int(line[1:])
+        elif line.startswith("n") and pid is not None and pid != os.getpid():
+            if line[1:].split()[0] in wanted:
+                return pid
+    return None
+
+
+def _darwin_pid_cwd(pid):
+    try:
+        proc = subprocess.run(
+            [LSOF, "-a", "-n", "-P", "-d", "cwd", "-p", str(pid), "-F", "n"],
+            capture_output=True, text=True, timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    in_cwd = False
+    for line in proc.stdout.splitlines():
+        if line.startswith("f"):
+            in_cwd = line == "fcwd"
+        elif in_cwd and line.startswith("n"):
+            return line[1:] or None
+    return None
+
+
 def peer_pid(client_port, server_port):
     """PID of the local process (same user) holding the client end of a loopback TCP connection, or None."""
+    if sys.platform == "darwin":
+        return _darwin_peer_pid(client_port, server_port)
     inode = None
     for table in ("/proc/net/tcp", "/proc/net/tcp6"):
         try:
@@ -86,6 +133,8 @@ def peer_cwd(client_port, server_port):
     pid = peer_pid(client_port, server_port)
     if pid is None:
         return None
+    if sys.platform == "darwin":
+        return _darwin_pid_cwd(pid)
     try:
         return os.readlink(f"/proc/{pid}/cwd")
     except OSError:
