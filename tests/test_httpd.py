@@ -107,3 +107,30 @@ def test_claude_config_keeps_other_keys(tmp_path, monkeypatch):
     assert data["other"] == 1 and data["mcpServers"]["x"] == {"type": "stdio"}
     assert data["mcpServers"]["kpxc"]["type"] == "http"
     assert data["mcpServers"]["kpxc"]["headers"]["Authorization"] == f"Bearer {httpd.load_token()}"
+
+
+def test_darwin_lsof_parsers(monkeypatch):
+    import subprocess
+    self_pid = os.getpid()
+
+    def fake_run(cmd, **kw):
+        if "-i" in cmd:
+            if "TCP:50001" in cmd:
+                out = f"p{self_pid}\nf5\nn127.0.0.1:47321->127.0.0.1:50001\np4242\nf3\nn127.0.0.1:50001->127.0.0.1:47321\n"
+                return subprocess.CompletedProcess(cmd, 0, out, "")
+            if "TCP:50002" in cmd:
+                out = "p4343\nf4\nn[::1]:50002->[::1]:47321\n"
+                return subprocess.CompletedProcess(cmd, 0, out, "")
+            return subprocess.CompletedProcess(cmd, 1, "", "")
+        if "-d" in cmd:
+            if "4242" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, "p4242\nfcwd\nn/Users/demo/project\n", "")
+            return subprocess.CompletedProcess(cmd, 1, "", "")
+        raise AssertionError(f"unexpected cmd {cmd}")
+
+    monkeypatch.setattr(httpd.subprocess, "run", fake_run)
+    assert httpd._darwin_peer_pid(50001, 47321) == 4242
+    assert httpd._darwin_peer_pid(50002, 47321) == 4343
+    assert httpd._darwin_peer_pid(50003, 47321) is None
+    assert httpd._darwin_pid_cwd(4242) == "/Users/demo/project"
+    assert httpd._darwin_pid_cwd(9999) is None

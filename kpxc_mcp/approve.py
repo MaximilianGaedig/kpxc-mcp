@@ -1,24 +1,46 @@
 """Approval prompts the user answers outside the agent's view.
 
-Two channels race: a zenity dialog on the desktop and, when configured, a Matrix message the user reacts to from their
-phone (kpxc_mcp.matrix). The first answer (Allow or Deny) wins and the other prompt is withdrawn. A channel that times out or
-fails is no answer; when no channel answers, the request is denied.
+Two channels race: a desktop dialog (zenity on Linux, osascript on macOS) and, when configured, a Matrix message the
+user reacts to from their phone (kpxc_mcp.matrix). The first answer (Allow or Deny) wins and the other prompt is
+withdrawn. A channel that times out or fails is no answer; when no channel answers, the request is denied.
 """
 
 import contextlib
 import os
 import shutil
 import subprocess
+import sys
 import threading
 
 from . import context, matrix
 
 TIMEOUT = 120
 NOTICE_AFTER = 2.0  # KeePassXC answers at once unless one of its own dialogs is open
+OSASCRIPT = "/usr/bin/osascript"
 
 
 class NoAnswer(Exception):
     """A channel ended without the user deciding (timed out, could not show); the other channels still can."""
+
+
+def _prompt_header(text):
+    caller = context.default_cwd()
+    title = f"kpxc-mcp: {os.path.basename(caller.rstrip('/')) or caller}" if caller else "kpxc-mcp"
+    if caller:
+        text = f"Agent working in {caller}\n\n{text}"
+    return title, text
+
+
+def _applescript_quote(text):
+    """Quote a Python string as an AppleScript string literal."""
+    s = (text.replace("\x00", "")
+             .replace("\\", "\\\\")
+             .replace('"', '\\"')
+             .replace("\r\n", "\n")
+             .replace("\r", "\\r")
+             .replace("\n", "\\n")
+             .replace("\t", "\\t"))
+    return f'"{s}"'
 
 
 class Desktop:
@@ -34,10 +56,7 @@ class Desktop:
     def ask(self, text, options):
         """Returns the chosen key, None when denied or timed out."""
         keys = [k for k, _ in options]
-        caller = context.default_cwd()
-        title = f"kpxc-mcp: {os.path.basename(caller.rstrip('/')) or caller}" if caller else "kpxc-mcp"
-        if caller:
-            text = f"Agent working in {caller}\n\n{text}"
+        title, text = _prompt_header(text)
         base = [shutil.which("zenity"), "--no-markup", f"--title={title}", f"--timeout={TIMEOUT}",
                 "--cancel-label=Deny", "--icon=dialog-password"]
         if keys == ["once", "always"]:
@@ -75,10 +94,120 @@ class Desktop:
             self.proc.terminate()
 
 
+class MacOSDesktop:
+    """A native macOS dialog via /usr/bin/osascript that can be withdrawn while open."""
+
+    def __init__(self):
+        self.proc = None
+
+    @staticmethod
+    def available():
+        return sys.platform == "darwin" and os.path.isfile(OSASCRIPT) and os.access(OSASCRIPT, os.X_OK)
+
+    def ask(self, text, options):
+        """Returns the chosen key, or None when denied."""
+        if not options:
+            return None
+        keys = [k for k, _ in options]
+        title, body = _prompt_header(text)
+        timeout = max(1, int(TIMEOUT))
+        if keys == ["once", "always"]:
+            always_label = options[1][1]
+            dialog_text = f"{body}\n\n{always_label}" if always_label and always_label != "Allow always" else body
+            script = (
+                "try\n"
+                f"set r to display dialog {_applescript_quote(dialog_text)} with title {_applescript_quote(title)} "
+                'buttons {"Deny", "Allow always", "Allow once"} default button "Allow once" cancel button "Deny" '
+                f"with icon caution giving up after {timeout}\n"
+                'if gave up of r then return "TIMEOUT"\n'
+                'return "BTN:" & (button returned of r)\n'
+                "on error number -128\n"
+                'return "DENY"\n'
+                "end try"
+            )
+            proc_timeout = TIMEOUT + 5
+        elif len(options) == 1:
+            dialog_text = f"{body}\n\n{options[0][1]}".rstrip()
+            script = (
+                "try\n"
+                f"set r to display dialog {_applescript_quote(dialog_text)} with title {_applescript_quote(title)} "
+                'buttons {"Deny", "Allow"} default button "Allow" cancel button "Deny" '
+                f"with icon caution giving up after {timeout}\n"
+                'if gave up of r then return "TIMEOUT"\n'
+                'return "BTN:" & (button returned of r)\n'
+                "on error number -128\n"
+                'return "DENY"\n'
+                "end try"
+            )
+            proc_timeout = TIMEOUT + 5
+        else:
+            items = [f"{i}. {label.replace(chr(13), ' ').replace(chr(10), ' ')}"
+                     for i, (_, label) in enumerate(options, 1)]
+            quoted_items = ", ".join(_applescript_quote(item) for item in items)
+            script = (
+                f"set itemsList to {{{quoted_items}}}\n"
+                "try\n"
+                f"set picked to choose from list itemsList with title {_applescript_quote(title)} "
+                f"with prompt {_applescript_quote(body)} default items {{item 1 of itemsList}} "
+                'OK button name "Allow" cancel button name "Deny" '
+                "multiple selections allowed false empty selection allowed false\n"
+                'if picked is false then return "DENY"\n'
+                'return "ITEM:" & (item 1 of picked)\n'
+                "on error number -128\n"
+                'return "DENY"\n'
+                "end try"
+            )
+            proc_timeout = TIMEOUT
+
+        self.proc = subprocess.Popen([OSASCRIPT, "-e", script], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                     text=True)
+        try:
+            out, _ = self.proc.communicate(timeout=proc_timeout)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+            self.proc.wait()
+            raise NoAnswer("desktop prompt timed out")
+        if self.proc.returncode != 0:
+            raise NoAnswer(f"osascript exited with {self.proc.returncode}")
+        out = out.rstrip("\r\n")
+        if out == "DENY":
+            return None
+        if out == "TIMEOUT":
+            raise NoAnswer("desktop prompt timed out")
+        if keys == ["once", "always"]:
+            if out == "BTN:Allow once":
+                return "once"
+            if out == "BTN:Allow always":
+                return "always"
+            raise NoAnswer(f"unexpected osascript output: {out!r}")
+        if len(options) == 1:
+            if out == "BTN:Allow":
+                return options[0][0]
+            raise NoAnswer(f"unexpected osascript output: {out!r}")
+        if out.startswith("ITEM:"):
+            return dict(zip(items, keys)).get(out.removeprefix("ITEM:"))
+        raise NoAnswer(f"unexpected osascript output: {out!r}")
+
+    def withdraw(self):
+        if self.proc and self.proc.poll() is None:
+            try:
+                self.proc.terminate()
+            except OSError:
+                pass
+
+
+def _desktop_channel():
+    if sys.platform == "darwin" and MacOSDesktop.available():
+        return MacOSDesktop()
+    if Desktop.available():
+        return Desktop()
+    return None
+
+
 def _race(text, options):
     channels = []
-    if Desktop.available():
-        channels.append(("desktop", Desktop()))
+    if desk := _desktop_channel():
+        channels.append(("desktop", desk))
     phone = matrix.Approver.from_config()
     if phone:
         channels.append(("phone", phone))

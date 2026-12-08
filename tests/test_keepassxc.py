@@ -1,10 +1,12 @@
 import os
 import stat
+from pathlib import Path
 
 import pytest
 
-from kpxc_mcp.keepassxc import (Connection, KeePassXCError, connect_associated, increment_nonce, load_association,
-                                state_path, string_fields)
+from kpxc_mcp import keepassxc
+from kpxc_mcp.keepassxc import (Connection, KeePassXCError, SOCKET_NAME, connect_associated, increment_nonce,
+                                load_association, socket_path, state_path, string_fields)
 
 
 def test_increment_nonce_is_little_endian_with_carry():
@@ -94,3 +96,80 @@ def test_find_entries_tool_lists_titles_never_secrets(paired):
     result = find_entries("CAMERA")
     assert result["entries"] == [{"title": "Camera", "url": "https://www.example.net", "uuid": "a" * 32}]
     assert "pw-x" not in str(result) and "'me'" not in str(result)
+
+
+def test_socket_path_env_override(monkeypatch):
+    monkeypatch.setenv("KPXC_MCP_SOCKET", "/custom/override.sock")
+    assert socket_path() == "/custom/override.sock"
+
+
+def test_darwin_user_temp_dir_invokes_getconf(monkeypatch):
+    import subprocess
+    calls = []
+
+    def fake_run(cmd, **kw):
+        calls.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, stdout="/var/folders/xx/T/\n", stderr="")
+
+    monkeypatch.setattr(keepassxc.subprocess, "run", fake_run)
+    assert keepassxc._darwin_user_temp_dir() == "/var/folders/xx/T/"
+    assert calls == [["/usr/bin/getconf", "DARWIN_USER_TEMP_DIR"]]
+
+    monkeypatch.setattr(keepassxc.subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(cmd, 1, "", "err"))
+    assert keepassxc._darwin_user_temp_dir() is None
+
+
+def test_socket_path_darwin_tmpdir_and_darwin_user_temp_fallback(tmp_path, monkeypatch):
+    monkeypatch.delenv("KPXC_MCP_SOCKET", raising=False)
+    monkeypatch.setattr(keepassxc.sys, "platform", "darwin")
+    orca_tmp = tmp_path / "orca-tmp"
+    darwin_tmp = tmp_path / "darwin-user-tmp"
+    orca_tmp.mkdir()
+    darwin_tmp.mkdir()
+    monkeypatch.setenv("TMPDIR", str(orca_tmp))
+    monkeypatch.setattr(keepassxc, "_darwin_user_temp_dir", lambda: str(darwin_tmp) + "/")
+
+    assert keepassxc._socket_candidates() == [
+        orca_tmp / SOCKET_NAME,
+        darwin_tmp / SOCKET_NAME,
+        Path("/private/tmp") / SOCKET_NAME,
+        Path("/tmp") / SOCKET_NAME,
+    ]
+
+    user_sock = darwin_tmp / SOCKET_NAME
+    user_sock.write_text("")
+    assert socket_path() == str(user_sock)
+
+    orca_sock = orca_tmp / SOCKET_NAME
+    orca_sock.write_text("")
+    assert socket_path() == str(orca_sock)
+
+    monkeypatch.setenv("TMPDIR", str(darwin_tmp))
+    candidates = keepassxc._socket_candidates()
+    assert candidates == [
+        darwin_tmp / SOCKET_NAME,
+        Path("/private/tmp") / SOCKET_NAME,
+        Path("/tmp") / SOCKET_NAME,
+    ]
+
+
+def test_socket_path_linux_xdg_runtime_dir(tmp_path, monkeypatch):
+    monkeypatch.delenv("KPXC_MCP_SOCKET", raising=False)
+    monkeypatch.setattr(keepassxc.sys, "platform", "linux")
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+
+    direct = tmp_path / SOCKET_NAME
+    direct.write_text("")
+    assert socket_path() == str(direct)
+
+    flatpak = tmp_path / "app/org.keepassxc.KeePassXC" / SOCKET_NAME
+    flatpak.parent.mkdir(parents=True)
+    flatpak.write_text("")
+    assert socket_path() == str(flatpak)
+
+
+def test_socket_path_missing_raises(tmp_path, monkeypatch):
+    monkeypatch.delenv("KPXC_MCP_SOCKET", raising=False)
+    monkeypatch.setattr(keepassxc, "_socket_candidates", lambda: [tmp_path / "missing" / SOCKET_NAME])
+    with pytest.raises(KeePassXCError, match="no socket found"):
+        socket_path()

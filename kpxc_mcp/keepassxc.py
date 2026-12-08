@@ -10,6 +10,8 @@ import json
 import os
 import re
 import socket
+import subprocess
+import sys
 from pathlib import Path
 
 from nacl.public import Box, PrivateKey, PublicKey
@@ -52,11 +54,39 @@ def increment_nonce(nonce):
     return bytes(n)
 
 
+def _darwin_user_temp_dir():
+    try:
+        out = subprocess.run(
+            ["/usr/bin/getconf", "DARWIN_USER_TEMP_DIR"],
+            capture_output=True, text=True, timeout=2,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if out.returncode != 0:
+        return None
+    return out.stdout.strip() or None
+
+
+def _socket_candidates():
+    if sys.platform == "darwin":
+        dirs = []
+        seen = set()
+        for d in (os.environ.get("TMPDIR"), _darwin_user_temp_dir(), "/private/tmp", "/tmp"):
+            if not d:
+                continue
+            p = Path(d)
+            if p not in seen:
+                seen.add(p)
+                dirs.append(p)
+        return [d / SOCKET_NAME for d in dirs]
+    runtime = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"))
+    return [runtime / "app/org.keepassxc.KeePassXC" / SOCKET_NAME, runtime / SOCKET_NAME]
+
+
 def socket_path():
     if override := os.environ.get("KPXC_MCP_SOCKET"):
         return override
-    runtime = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"))
-    for candidate in (runtime / "app/org.keepassxc.KeePassXC" / SOCKET_NAME, runtime / SOCKET_NAME):
+    for candidate in _socket_candidates():
         if candidate.exists():
             return str(candidate)
     raise KeePassXCError("KeePassXC is not running or browser integration is off (no socket found)")
