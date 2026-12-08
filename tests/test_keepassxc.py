@@ -173,3 +173,9 @@ def test_socket_path_missing_raises(tmp_path, monkeypatch):
     monkeypatch.setattr(keepassxc, "_socket_candidates", lambda: [tmp_path / "missing" / SOCKET_NAME])
     with pytest.raises(KeePassXCError, match="no socket found"):
         socket_path()
+
+
+def test_find_entries_empty_database_returns_empty_list(paired):
+    from kpxc_mcp.server import find_entries
+    paired.allow_list_entries = True
+    assert find_entries("anything") == {"status": "ok", "entries": [], "truncated": False}

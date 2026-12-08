@@ -32,6 +32,7 @@ ERROR_DATABASE_NOT_OPENED = "1"
 ERROR_ACTION_CANCELLED_OR_DENIED = "6"
 ERROR_ASSOCIATION_FAILED = "8"
 ERROR_NO_LOGINS_FOUND = "15"
+ERROR_NO_GROUPS_FOUND = "16"
 ERROR_ACCESS_TO_ALL_ENTRIES_DENIED = "19"
 
 UUID_HEX = re.compile(r"^[0-9a-fA-F]{32}$")
@@ -250,6 +251,8 @@ class Connection:
         except KeePassXCError as e:
             if e.code == ERROR_ACCESS_TO_ALL_ENTRIES_DENIED:
                 return None
+            if e.code == ERROR_NO_GROUPS_FOUND:
+                return []
             raise
 
     def find_entries(self, assoc, selector):
